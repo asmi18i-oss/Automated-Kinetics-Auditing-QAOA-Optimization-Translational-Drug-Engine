@@ -3,10 +3,9 @@ import time
 import json
 import requests
 import streamlit as st
-from google import genai
 
 HEADERS = {
-    "User-Agent": "EnzyQuantaAI/4.0 (mailto:research@enzyquanta.org; ORCID: 0009-0006-6385-8700)"
+    "User-Agent": "EnzyQuantaAI/5.0 (mailto:research@enzyquanta.org; ORCID: 0009-0006-6385-8700)"
 }
 
 
@@ -24,7 +23,7 @@ def _reconstruct_openalex_abstract(inv_index: dict) -> str:
 def fetch_literature_multi_source(query: str, max_results: int = 15) -> list:
     papers = []
 
-    # 1. Primary Source: OpenAlex API (Includes abstracts & DOIs, reliable from cloud IPs)
+    # 1. Primary Source: OpenAlex API (Reliable from cloud servers, includes abstracts & DOIs)
     try:
         oa_url = "https://api.openalex.org/works"
         oa_params = {
@@ -78,7 +77,7 @@ def fetch_literature_multi_source(query: str, max_results: int = 15) -> list:
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def fetch_pubchem_compounds_v4(query: str, limit: int = 6) -> list:
+def fetch_pubchem_compounds_v5(query: str, limit: int = 6) -> list:
     clean_term = re.sub(
         r"\b(glucosidase|synthetase|synthase|reductase|oxidase|dehydrogenase|kinase|hydrolase|esterase|transferase|lyase|isomerase|ligase)\b",
         "",
@@ -129,7 +128,7 @@ def fetch_europe_pmc(query: str, max_results: int = 15) -> list:
 
 
 def fetch_pubchem_compounds(query: str, limit: int = 6) -> list:
-    return fetch_pubchem_compounds_v4(query, limit)
+    return fetch_pubchem_compounds_v5(query, limit)
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -164,10 +163,6 @@ def fetch_pdb_structure(query: str) -> dict:
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_clinical_trials_and_who(query: str, max_trials: int = 10) -> list:
-    """
-    Combines US ClinicalTrials.gov + WHO ICTRP / Global Registry Indexed Trials
-    (via OpenAlex & Europe PMC Clinical Trial filters + WHO GHO Indicator lookup).
-    """
     trials = []
 
     # 1. ClinicalTrials.gov v2 API
@@ -193,7 +188,7 @@ def fetch_clinical_trials_and_who(query: str, max_trials: int = 10) -> list:
     except Exception:
         pass
 
-    # 2. WHO ICTRP / CTRI / EU-CTR / WHO IRIS Reports via OpenAlex Global Registry Search
+    # 2. WHO ICTRP / CTRI / EU-CTR Indexed Reports via OpenAlex
     try:
         who_url = "https://api.openalex.org/works"
         who_params = {
@@ -217,7 +212,7 @@ def fetch_clinical_trials_and_who(query: str, max_trials: int = 10) -> list:
     except Exception:
         pass
 
-    # 3. Direct WHO ICTRP Search Portal Link for the exact target
+    # 3. Direct WHO ICTRP Live Search Portal Link
     encoded_q = requests.utils.quote(query)
     trials.append({
         "Registry_Source": "WHO ICTRP Live Portal",
@@ -235,12 +230,24 @@ def fetch_clinical_trials(query: str, max_trials: int = 10) -> list:
     return fetch_clinical_trials_and_who(query, max_trials)
 
 
+def _get_gemini_key() -> str:
+    # Check multiple common secret key names automatically
+    for k in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "API_KEY"]:
+        val = st.secrets.get(k, "")
+        if val and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
 def extract_kinetics_with_gemini(enzyme_name: str, papers: list) -> dict:
-    api_key = st.secrets.get("GEMINI_API_KEY", "")
+    api_key = _get_gemini_key()
     if not api_key:
-        return {"records": [], "audit_summary": "⚠️ GEMINI_API_KEY is missing in Streamlit App Settings -> Secrets!"}
+        return {
+            "records": [],
+            "audit_summary": "⚠️ GEMINI_API_KEY not found! Go to Manage App -> Settings -> Secrets and add: GEMINI_API_KEY = \"your_key\""
+        }
     if not papers:
-        return {"records": [], "audit_summary": "No research papers found from OpenAlex/Europe PMC."}
+        return {"records": [], "audit_summary": "No research papers found for this query."}
 
     context_blocks = []
     for idx, p in enumerate(papers[:12], 1):
@@ -280,14 +287,26 @@ Return ONLY valid JSON with this exact schema:
 PAPERS:
 {chr(10).join(context_blocks)}
 """
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-        )
-        raw = response.text.strip()
-        raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
-        return json.loads(raw)
-    except Exception as e:
-        return {"records": [], "audit_summary": f"Gemini API Note: {str(e)}"}
+
+    # Direct Gemini REST API call (works reliably without SDK version conflicts)
+    for model_name in ["gemini-2.5-flash", "gemini-2.0-flash"]:
+        try:
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.1}
+            }
+            resp = requests.post(endpoint, json=payload, timeout=30)
+            if resp.status_code == 200:
+                data = resp.json()
+                raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
+                return json.loads(raw)
+            elif resp.status_code in (400, 403):
+                err_msg = resp.json().get("error", {}).get("message", resp.text)
+                return {"records": [], "audit_summary": f"Gemini API Key Error ({resp.status_code}): {err_msg}"}
+        except Exception as e:
+            last_err = str(e)
+            continue
+
+    return {"records": [], "audit_summary": f"Gemini connection issue: {locals().get('last_err', 'Unknown error')}"}
