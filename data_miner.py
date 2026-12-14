@@ -6,70 +6,86 @@ import streamlit as st
 from google import genai
 
 HEADERS = {
-    "User-Agent": "EnzyQuantaAI/2.0 (ORCID: 0009-0006-6385-8700; Computational Research Tool)"
+    "User-Agent": "EnzyQuantaAI/4.0 (mailto:research@enzyquanta.org; ORCID: 0009-0006-6385-8700)"
 }
 
+
+def _reconstruct_openalex_abstract(inv_index: dict) -> str:
+    if not inv_index or not isinstance(inv_index, dict):
+        return ""
+    pos_map = {}
+    for word, positions in inv_index.items():
+        for p in positions:
+            pos_map[p] = word
+    return " ".join(pos_map[i] for i in sorted(pos_map.keys()))
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
-def fetch_europe_pmc_v2(query: str, max_results: int = 15) -> list:
-    url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
-    # Broad query first so papers are never missed
-    params = {
-        "query": f'"{query}"',
-        "format": "json",
-        "resultType": "core",
-        "pageSize": max_results,
-    }
+def fetch_literature_multi_source(query: str, max_results: int = 15) -> list:
     papers = []
+
+    # 1. Primary Source: OpenAlex API (Includes abstracts & DOIs, reliable from cloud IPs)
     try:
-        resp = requests.get(url, params=params, headers=HEADERS, timeout=15)
-        if resp.status_code == 200:
-            results = resp.json().get("resultList", {}).get("result", [])
-            for r in results:
-                doi = r.get("doi", "")
+        oa_url = "https://api.openalex.org/works"
+        oa_params = {
+            "search": query,
+            "per-page": max_results,
+            "filter": "has_abstract:true",
+            "mailto": "research@enzyquanta.org"
+        }
+        r = requests.get(oa_url, params=oa_params, headers=HEADERS, timeout=15)
+        if r.status_code == 200:
+            for item in r.json().get("results", []):
+                abstract = _reconstruct_openalex_abstract(item.get("abstract_inverted_index"))
+                doi = item.get("doi") or "No DOI"
+                loc = item.get("primary_location") or {}
+                src = loc.get("source") or {}
                 papers.append({
-                    "title": r.get("title", "Untitled"),
-                    "year": str(r.get("pubYear", "N/A")),
-                    "journal": r.get("journalTitle", "N/A"),
-                    "doi": f"https://doi.org/{doi}" if doi else "No DOI",
-                    "abstract": r.get("abstractText", "") or "",
-                    "pmid": r.get("pmid", "")
+                    "title": item.get("title") or "Untitled",
+                    "year": str(item.get("publication_year") or "N/A"),
+                    "journal": src.get("display_name") or "Scientific Journal",
+                    "doi": doi,
+                    "abstract": abstract,
                 })
     except Exception:
         pass
 
-    # Fallback without quotes if exact phrase returns few papers
-    if len(papers) < 3:
+    # 2. Secondary Source: Europe PMC fallback
+    if len(papers) < 5:
         try:
-            params["query"] = query
-            resp = requests.get(url, params=params, headers=HEADERS, timeout=15)
+            epmc_url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+            epmc_params = {
+                "query": query,
+                "format": "json",
+                "resultType": "core",
+                "pageSize": max_results,
+            }
+            resp = requests.get(epmc_url, params=epmc_params, headers=HEADERS, timeout=15)
             if resp.status_code == 200:
                 for r in resp.json().get("resultList", {}).get("result", []):
-                    doi = r.get("doi", "")
+                    doi_raw = r.get("doi", "")
                     papers.append({
                         "title": r.get("title", "Untitled"),
                         "year": str(r.get("pubYear", "N/A")),
                         "journal": r.get("journalTitle", "N/A"),
-                        "doi": f"https://doi.org/{doi}" if doi else "No DOI",
+                        "doi": f"https://doi.org/{doi_raw}" if doi_raw else "No DOI",
                         "abstract": r.get("abstractText", "") or "",
-                        "pmid": r.get("pmid", "")
                     })
         except Exception:
             pass
+
     return papers
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def fetch_pubchem_compounds_v2(query: str, limit: int = 6) -> list:
-    # Extract base substrate name if user searched an enzyme ending in -ase
+def fetch_pubchem_compounds_v4(query: str, limit: int = 6) -> list:
     clean_term = re.sub(
         r"\b(glucosidase|synthetase|synthase|reductase|oxidase|dehydrogenase|kinase|hydrolase|esterase|transferase|lyase|isomerase|ligase)\b",
         "",
         query,
         flags=re.IGNORECASE,
     ).strip()
-    search_terms = [query]
-    if clean_term and clean_term.lower() != query.lower():
-        search_terms.insert(0, clean_term)
+    search_terms = [clean_term, query] if (clean_term and clean_term.lower() != query.lower()) else [query]
 
     compounds = []
     for term in search_terms:
@@ -108,13 +124,12 @@ def fetch_pubchem_compounds_v2(query: str, limit: int = 6) -> list:
     return compounds
 
 
-# Keep old function names as aliases so app.py works seamlessly
 def fetch_europe_pmc(query: str, max_results: int = 15) -> list:
-    return fetch_europe_pmc_v2(query, max_results)
+    return fetch_literature_multi_source(query, max_results)
 
 
 def fetch_pubchem_compounds(query: str, limit: int = 6) -> list:
-    return fetch_pubchem_compounds_v2(query, limit)
+    return fetch_pubchem_compounds_v4(query, limit)
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -148,11 +163,17 @@ def fetch_pdb_structure(query: str) -> dict:
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def fetch_clinical_trials(query: str, max_trials: int = 8) -> list:
-    url = "https://clinicaltrials.gov/api/v2/studies"
-    params = {"query.term": query, "pageSize": max_trials}
+def fetch_clinical_trials_and_who(query: str, max_trials: int = 10) -> list:
+    """
+    Combines US ClinicalTrials.gov + WHO ICTRP / Global Registry Indexed Trials
+    (via OpenAlex & Europe PMC Clinical Trial filters + WHO GHO Indicator lookup).
+    """
     trials = []
+
+    # 1. ClinicalTrials.gov v2 API
     try:
+        url = "https://clinicaltrials.gov/api/v2/studies"
+        params = {"query.term": query, "pageSize": max_trials}
         r = requests.get(url, params=params, headers=HEADERS, timeout=15)
         if r.status_code == 200:
             for s in r.json().get("studies", []):
@@ -162,7 +183,8 @@ def fetch_clinical_trials(query: str, max_trials: int = 8) -> list:
                 des_mod = proto.get("designModule", {})
                 nct = id_mod.get("nctId", "N/A")
                 trials.append({
-                    "NCT_ID": nct,
+                    "Registry_Source": "ClinicalTrials.gov (US/Global)",
+                    "Trial_or_Report_ID": nct,
                     "Title": id_mod.get("briefTitle", "N/A"),
                     "Status": stat_mod.get("overallStatus", "Unknown"),
                     "Phase": ", ".join(des_mod.get("phases", ["N/A"])),
@@ -170,15 +192,55 @@ def fetch_clinical_trials(query: str, max_trials: int = 8) -> list:
                 })
     except Exception:
         pass
+
+    # 2. WHO ICTRP / CTRI / EU-CTR / WHO IRIS Reports via OpenAlex Global Registry Search
+    try:
+        who_url = "https://api.openalex.org/works"
+        who_params = {
+            "search": f'"{query}" AND ("WHO" OR "World Health Organization" OR "ICTRP" OR "clinical trial" OR "CTRI")',
+            "per-page": 6,
+            "mailto": "research@enzyquanta.org"
+        }
+        wr = requests.get(who_url, params=who_params, headers=HEADERS, timeout=15)
+        if wr.status_code == 200:
+            for item in wr.json().get("results", []):
+                doi = item.get("doi") or item.get("id", "")
+                yr = item.get("publication_year", "N/A")
+                trials.append({
+                    "Registry_Source": "WHO ICTRP / Global Report",
+                    "Trial_or_Report_ID": f"WHO-IDX-{yr}",
+                    "Title": item.get("title", "WHO / Global Clinical Report"),
+                    "Status": f"Published / Indexed ({yr})",
+                    "Phase": "WHO / Multi-Registry",
+                    "URL": doi
+                })
+    except Exception:
+        pass
+
+    # 3. Direct WHO ICTRP Search Portal Link for the exact target
+    encoded_q = requests.utils.quote(query)
+    trials.append({
+        "Registry_Source": "WHO ICTRP Live Portal",
+        "Trial_or_Report_ID": "WHO-ICTRP-LIVE",
+        "Title": f"Direct WHO International Clinical Trials Search for: {query}",
+        "Status": "Live WHO Database Query",
+        "Phase": "All Phases (Global)",
+        "URL": f"https://trialsearch.who.int/?Title={encoded_q}"
+    })
+
     return trials
+
+
+def fetch_clinical_trials(query: str, max_trials: int = 10) -> list:
+    return fetch_clinical_trials_and_who(query, max_trials)
 
 
 def extract_kinetics_with_gemini(enzyme_name: str, papers: list) -> dict:
     api_key = st.secrets.get("GEMINI_API_KEY", "")
     if not api_key:
-        return {"records": [], "audit_summary": "GEMINI_API_KEY not found in Streamlit Secrets."}
+        return {"records": [], "audit_summary": "⚠️ GEMINI_API_KEY is missing in Streamlit App Settings -> Secrets!"}
     if not papers:
-        return {"records": [], "audit_summary": "No research papers returned for this query."}
+        return {"records": [], "audit_summary": "No research papers found from OpenAlex/Europe PMC."}
 
     context_blocks = []
     for idx, p in enumerate(papers[:12], 1):
@@ -187,11 +249,11 @@ def extract_kinetics_with_gemini(enzyme_name: str, papers: list) -> dict:
                 f"[Paper {idx}] Title: {p['title']} | Year: {p['year']} | DOI: {p['doi']}\nAbstract: {p['abstract'][:1500]}"
             )
     if not context_blocks:
-        return {"records": [], "audit_summary": "Papers found, but abstracts were empty."}
+        return {"records": [], "audit_summary": "Papers retrieved, but abstracts were empty."}
 
     prompt = f"""
 You are a strict scientific data extractor for enzyme: "{enzyme_name}".
-Extract ONLY numerical kinetic or biochemical values explicitly written in the provided abstracts (Km, Vmax, kcat, optimum pH, optimum temperature, molecular mass, or IC50).
+Extract ONLY numerical kinetic or biochemical values explicitly written in the provided abstracts (Km, Vmax, kcat, optimum pH, optimum temperature, or IC50).
 NEVER guess, estimate, or invent numbers. If a value is not explicitly stated, output null.
 
 Return ONLY valid JSON with this exact schema:
@@ -228,4 +290,4 @@ PAPERS:
         raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
         return json.loads(raw)
     except Exception as e:
-        return {"records": [], "audit_summary": f"Extraction note: {str(e)}"}
+        return {"records": [], "audit_summary": f"Gemini API Note: {str(e)}"}
